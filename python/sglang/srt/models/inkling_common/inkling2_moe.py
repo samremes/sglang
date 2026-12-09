@@ -741,9 +741,85 @@ class Inkling2Experts(nn.Module):
                 self.w2_scale, out=self.w2_cute_scale
             )
 
+    def _get_grand_moe_runner(self):
+        runner = getattr(self, "_grand_moe_runner", None)
+        if runner is not None:
+            return runner
+        from sglang.srt.layers.moe.grand_moe_flydsl import (
+            GrandMoeConfig,
+            GrandMoeFlydslRunner,
+            resolve_grand_moe_group,
+        )
+
+        parallel = get_parallel()
+        tp_size = parallel.moe_tp_size
+        ep_size = parallel.moe_ep_size
+        nvfp4 = self.w13_weight.dtype == torch.uint8
+        cfg = GrandMoeConfig(
+            tp_size=tp_size,
+            ep_size=ep_size,
+            model_dim=self.w2_weight.shape[1],
+            inter_dim_total=(self.output_sizes["w13"] // 2) * tp_size,
+            num_experts_total=self.num_global_experts,
+            topk=self.top_k,
+            a_dtype="fp4" if nvfp4 else "fp8",
+            h_dtype="fp4" if nvfp4 else "fp8",
+            act="situ_glu",
+            situ_beta1=float(self.gate_cap),
+            situ_beta2=float(self.up_cap),
+            gate_mode="separated" if nvfp4 else "interleave",
+            epilogue_mode="raw_bf16",
+        )
+        runner = GrandMoeFlydslRunner(
+            cfg,
+            group=resolve_grand_moe_group(tp_size, ep_size),
+            device=self.w13_weight.device,
+        )
+        self._grand_moe_runner = runner
+        return runner
+
+    def _forward_grand_moe(self, x, weights, ids):
+        runner = self._get_grand_moe_runner()
+        return runner.forward(
+            x,
+            ids.to(torch.int32),
+            weights.to(torch.float32),
+            self.w13_weight,
+            self.w13_scale,
+            self.w2_weight,
+            self.w2_scale,
+        ).out[: x.shape[0]]
+
+    def _should_use_grand_moe(self, x):
+        if not (
+            self.hip
+            and self.quantize_w13
+            and self.quantize_w2
+            and envs.SGLANG_AITER_GRAND_MOE.get()
+        ):
+            return False
+        from sglang.srt.layers.moe.grand_moe_flydsl import (
+            resolve_t_global,
+            should_use_grand_moe,
+        )
+
+        nvfp4 = self.w13_weight.dtype == torch.uint8
+        t_global = resolve_t_global(x.shape[0], self.ep_size, False)
+        return should_use_grand_moe(
+            t_global,
+            model_dim=x.shape[1],
+            inter_dim=self.output_sizes["w13"] // 2,
+            a_dtype="fp4" if nvfp4 else "fp8",
+            h_dtype="fp4" if nvfp4 else "fp8",
+            gate_mode="separated" if nvfp4 else "interleave",
+            act="situ_glu",
+        )
+
     def forward(self, x, weights, ids, combine=True):
         if x.shape[0] == 0:
             return x
+        if self._should_use_grand_moe(x):
+            return self._forward_grand_moe(x, weights, ids)
         if self.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import (
                 forward_experts,
@@ -1426,7 +1502,9 @@ class Inkling2MoE(nn.Module):
         super().__init__()
         parallel = get_parallel()
         if parallel.moe_dp_size != 1 or (
-            parallel.moe_ep_size > 1 and parallel.moe_tp_size > 1
+            parallel.moe_ep_size > 1
+            and parallel.moe_tp_size > 1
+            and not envs.SGLANG_AITER_GRAND_MOE.get()
         ):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
         self.gate = Inkling2Gate(config)
@@ -1446,6 +1524,14 @@ class Inkling2MoE(nn.Module):
         With total_tokens, x holds only local_input_rows(total_tokens, combine)."""
         if x.shape[0] == 0:
             return x
+        if total_tokens is None and self.experts._should_use_grand_moe(x):
+            weights, ids = self.gate(x)
+            out = self.experts._forward_grand_moe(x, weights, ids)
+            if not combine and get_parallel().moe_tp_size == 1:
+                return RoutedOutput(out, None, 0)
+            if get_parallel().moe_tp_size > 1:
+                out = all_reduce(out, get_parallel().moe_tp_group)
+            return out
         if self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward
 

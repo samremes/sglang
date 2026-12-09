@@ -339,9 +339,63 @@ def _swap_layer_weights(mega, layer) -> None:
     mega.w2_scale = layer._mega_w2_scale
 
 
+def _grand_moe_runner_for_deepseek(moe: DeepseekV2MoE):
+    runner = getattr(moe, "_grand_moe_runner", None)
+    if runner is not None:
+        return runner
+    from sglang.srt.layers.moe.grand_moe_flydsl import (
+        GrandMoeConfig,
+        GrandMoeFlydslRunner,
+        resolve_grand_moe_group,
+    )
+
+    parallel = get_parallel()
+    tp_size = parallel.moe_tp_size
+    ep_size = parallel.moe_ep_size
+    swiglu_limit = float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0)
+    cfg = GrandMoeConfig(
+        tp_size=tp_size,
+        ep_size=ep_size,
+        model_dim=moe.config.hidden_size,
+        inter_dim_total=moe.config.moe_intermediate_size * tp_size,
+        num_experts_total=moe.experts.num_experts,
+        topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        a_dtype="fp8",
+        h_dtype="fp4",
+        act="silu_clamped" if swiglu_limit > 0 else "silu_glu",
+        clamp_limit=swiglu_limit if swiglu_limit > 0 else float("inf"),
+        gate_mode="separated",
+        epilogue_mode="raw_bf16",
+    )
+    runner = GrandMoeFlydslRunner(
+        cfg,
+        group=resolve_grand_moe_group(tp_size, ep_size),
+        device=moe.experts.w13_weight.device,
+    )
+    moe._grand_moe_runner = runner
+    return runner
+
+
 def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool:
     if not get_moe_a2a_backend().is_megamoe():
         return False
+    if envs.SGLANG_AITER_GRAND_MOE.get() and not _is_gfx1250:
+        from sglang.srt.layers.moe.grand_moe_flydsl import (
+            resolve_t_global,
+            should_use_grand_moe,
+        )
+
+        parallel = get_parallel()
+        world = parallel.moe_tp_size * parallel.moe_ep_size
+        t_global = resolve_t_global(hidden_states.shape[0], world, False)
+        swiglu_limit = float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0)
+        if should_use_grand_moe(
+            t_global,
+            model_dim=moe.config.hidden_size,
+            inter_dim=moe.config.moe_intermediate_size,
+            act="silu_clamped" if swiglu_limit > 0 else "silu_glu",
+        ):
+            return True
     if not getattr(moe.experts, "_mega_moe_weights_built", False):
         return False
     if get_is_capture_mode():
@@ -453,6 +507,52 @@ def _run_mega_routed(
             )
             topk_weights = hidden_states.new_zeros((1, topk), dtype=torch.float32)
 
+    swiglu_limit = float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0)
+    if envs.SGLANG_AITER_GRAND_MOE.get() and not _is_gfx1250:
+        from sglang.srt.layers.moe.grand_moe_flydsl import (
+            resolve_t_global,
+            should_use_grand_moe,
+        )
+
+        parallel = get_parallel()
+        t_global = resolve_t_global(
+            num_tokens, parallel.moe_tp_size * parallel.moe_ep_size, False
+        )
+        act = "silu_clamped" if swiglu_limit > 0 else "silu_glu"
+        if should_use_grand_moe(
+            t_global,
+            model_dim=hidden_size,
+            inter_dim=moe.config.moe_intermediate_size,
+            act=act,
+        ):
+            runner = _grand_moe_runner_for_deepseek(moe)
+            w1_scale = getattr(
+                moe.experts,
+                "w13_weight_scale_inv",
+                getattr(moe.experts, "w13_weight_scale", None),
+            )
+            w2_scale = getattr(
+                moe.experts,
+                "w2_weight_scale_inv",
+                getattr(moe.experts, "w2_weight_scale", None),
+            )
+            gm_x = hidden_states if num_tokens else hidden_states.new_zeros((0, hidden_size))
+            gm_ids = topk_ids[:num_tokens] if num_tokens else topk_ids[:0]
+            gm_w = topk_weights[:num_tokens] if num_tokens else topk_weights[:0]
+            output = runner.forward(
+                gm_x,
+                gm_ids,
+                gm_w,
+                moe.experts.w13_weight,
+                w1_scale,
+                moe.experts.w2_weight,
+                w2_scale,
+                t_global=t_global,
+            ).out[:num_tokens]
+            if not moe.routed_scaling_factor_fused_in_topk:
+                output.mul_(moe.routed_scaling_factor)
+            return output
+
     selected_mtpr = _select_mtpr(forward_batch)
     x_in = x_in.contiguous()
     topk_ids = topk_ids.contiguous()
@@ -460,7 +560,6 @@ def _run_mega_routed(
     assert x_in.shape[0] <= selected_mtpr, (
         f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
     )
-    swiglu_limit = float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0)
     if _is_gfx1250:
         mega = _get_or_build_mega_moe_gfx1250(
             moe.experts,
