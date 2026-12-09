@@ -121,7 +121,7 @@ def applies(
 
     return (
         fmt in ("nvfp4", "mxfp8")
-        and num_local <= MAX_LOCAL_EXPERTS
+        and (num_local <= MAX_LOCAL_EXPERTS or envs.SGLANG_AITER_GRAND_MOE.get())
         and is_hip()
         and is_gfx95_supported()
         and envs.SGLANG_USE_AITER.get()

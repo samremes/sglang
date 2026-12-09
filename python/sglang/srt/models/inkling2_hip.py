@@ -136,6 +136,17 @@ def sp_moe(layer, state, attention, sp):
         [_norm(layer.mlp_norm)],
     )[0]
     experts = layer.mlp.experts
+    if experts._should_use_grand_moe(normed, input_sp=True):
+        weights, ids = layer.mlp.gate(normed)
+        out_block = experts._forward_grand_moe(
+            normed,
+            weights,
+            ids,
+            input_sp=True,
+            output_sp=True,
+            t_global=sp.padded,
+        )
+        return sp.window_from_block(out_block)
     weights, ids = layer.mlp.gate(normed)
     q, scale = inkling2_moe_aiter.quantize_input(experts, normed)
     q, scale, weights, ids = sp.gather_rows(q, scale, weights.float(), ids.int())

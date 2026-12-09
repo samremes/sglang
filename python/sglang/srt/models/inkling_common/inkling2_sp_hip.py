@@ -147,6 +147,13 @@ class SpStep(msgspec.Struct):
             self.comms.pynccl.all_gather(full, block.contiguous())
         return full[: self.tokens]
 
+    def window_from_block(self, block: torch.Tensor) -> torch.Tensor:
+        """(S, H) block owned by this rank -> (S + HALO, H) window via PyNccl all-gather."""
+        full = block.new_empty((self.padded, *block.shape[1:]))
+        with self.comms.pynccl.change_state(enable=True):
+            self.comms.pynccl.all_gather(full, block.contiguous())
+        return self.window(full)
+
     def gather_attention_input(self, block: torch.Tensor) -> torch.Tensor:
         """gather() of the attention input through FP8 e4m3 rows with per-128-channel scales where the packed format
         takes it (bf16, hidden a multiple of 512): quantized here, the packed bytes all-gathered exactly, the step's
