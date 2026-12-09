@@ -1105,6 +1105,105 @@ class KimiK3MoE(nn.Module):
         self._mega_moe_norm_fusable = fusable
         return fusable
 
+    def _get_grand_moe_runner(self, *, fuse_norm: bool = False):
+        runner = getattr(self, "_grand_moe_runner", None)
+        if runner is not None:
+            return runner
+        from sglang.srt.layers.moe.grand_moe_flydsl import (
+            GrandMoeConfig,
+            GrandMoeFlydslRunner,
+            resolve_grand_moe_group,
+        )
+
+        parallel = get_parallel()
+        tp_size = parallel.moe_tp_size
+        ep_size = parallel.moe_ep_size
+        cfg = GrandMoeConfig(
+            tp_size=tp_size,
+            ep_size=ep_size,
+            model_dim=self.moe_hidden_size,
+            inter_dim_total=self._mega_intermediate_size * tp_size,
+            num_experts_total=self.experts.num_experts,
+            topk=self._mega_top_k,
+            a_dtype="fp8",
+            h_dtype="fp4",
+            act="situ_glu",
+            situ_beta1=4.0,
+            situ_beta2=25.0,
+            gate_mode="separated",
+            input_sp=bool(self._sp_moe),
+            output_sp=bool(self._sp_moe),
+            epilogue_mode="rmsnorm_only" if fuse_norm else "raw_bf16",
+        )
+        runner = GrandMoeFlydslRunner(
+            cfg,
+            group=resolve_grand_moe_group(tp_size, ep_size),
+            device=self.experts.w13_weight.device,
+        )
+        self._grand_moe_runner = runner
+        return runner
+
+    def _prepare_grand_moe(self) -> None:
+        if _is_gfx95 and envs.SGLANG_AITER_GRAND_MOE.get():
+            self._get_grand_moe_runner(fuse_norm=self.routed_expert_norm is not None).prepare()
+
+    def _maybe_forward_grand_moe(
+        self,
+        routed_input: torch.Tensor,
+        topk_output,
+        *,
+        fuse_norm: bool = False,
+    ) -> Optional[torch.Tensor]:
+        if not (_is_gfx95 and envs.SGLANG_AITER_GRAND_MOE.get()):
+            return None
+        from sglang.srt.layers.moe.grand_moe_flydsl import (
+            resolve_t_global,
+            should_use_grand_moe,
+        )
+
+        parallel = get_parallel()
+        world = parallel.moe_tp_size * parallel.moe_ep_size
+        t_global = resolve_t_global(routed_input.shape[0], world, bool(self._sp_moe))
+        if not should_use_grand_moe(
+            t_global,
+            model_dim=self.moe_hidden_size,
+            inter_dim=self._mega_intermediate_size,
+            act="situ_glu",
+        ):
+            return None
+        runner = self._get_grand_moe_runner(fuse_norm=fuse_norm)
+        w1_scale = getattr(
+            self.experts,
+            "w13_weight_scale_inv",
+            getattr(self.experts, "w13_weight_scale", None),
+        )
+        w2_scale = getattr(
+            self.experts,
+            "w2_weight_scale_inv",
+            getattr(self.experts, "w2_weight_scale", None),
+        )
+        res = runner.forward(
+            routed_input,
+            topk_output.topk_ids.to(torch.int32),
+            topk_output.topk_weights.to(torch.float32),
+            self.experts.w13_weight,
+            w1_scale,
+            self.experts.w2_weight,
+            w2_scale,
+            epilogue_mode="rmsnorm_only" if fuse_norm else "raw_bf16",
+            norm_weight=self.routed_expert_norm.weight if fuse_norm else None,
+            eps=float(self.routed_expert_norm.variance_epsilon) if fuse_norm else 1e-6,
+            t_global=t_global,
+        )
+        y = res.out[: routed_input.shape[0]]
+        if not self.experts.should_fuse_routed_scaling_factor_in_topk:
+            if (
+                self.routed_scaling_factor is not None
+                and self.routed_scaling_factor != 1.0
+            ):
+                y.mul_(self.routed_scaling_factor)
+        return y
+
     def _forward_mega_experts(
         self,
         routed_input: torch.Tensor,
@@ -1118,6 +1217,13 @@ class KimiK3MoE(nn.Module):
         equivalent to `self.experts(routed_input, topk_output)` on an a2a
         backend (combine returns fully-summed rows; `_reduce_latent` then only
         applies the norm)."""
+        if (
+            gm_out := self._maybe_forward_grand_moe(
+                routed_input, topk_output, fuse_norm=fuse_norm
+            )
+        ) is not None:
+            return gm_out
+
         import deep_gemm
 
         from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
@@ -4516,6 +4622,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                     layer.mlp._mega_moe_buffer()
                 if _is_gfx95:
                     prepare_hip_paths(layer)
+                    layer.mlp._prepare_grand_moe()
                 # Convert the correction bias to fp32 once so the per-call
                 # .to(float32) in topk is a no-op, not one upcast kernel per
                 # MoE layer per step.
