@@ -750,11 +750,16 @@ class Inkling2Experts(nn.Module):
             GrandMoeFlydslRunner,
             resolve_grand_moe_group,
         )
+        from sglang.srt.runtime_context import get_context, get_schedule
 
         parallel = get_parallel()
         tp_size = parallel.moe_tp_size
         ep_size = parallel.moe_ep_size
         nvfp4 = self.w13_weight.dtype == torch.uint8
+        max_tokens = 16384
+        if get_context().is_config_namespace_published("schedule"):
+            chunk = int(get_schedule().chunked_prefill_size or 0)
+            max_tokens = max(max_tokens, chunk)
         cfg = GrandMoeConfig(
             tp_size=tp_size,
             ep_size=ep_size,
@@ -769,6 +774,7 @@ class Inkling2Experts(nn.Module):
             situ_beta2=float(self.up_cap),
             gate_mode="separated" if nvfp4 else "interleave",
             epilogue_mode="raw_bf16",
+            max_tokens=max_tokens,
         )
         runner = GrandMoeFlydslRunner(
             cfg,
@@ -787,6 +793,7 @@ class Inkling2Experts(nn.Module):
         input_sp: bool = False,
         output_sp: bool = False,
         t_global: int | None = None,
+        halo_rows: int = 0,
     ):
         runner = self._get_grand_moe_runner()
         state = self.aiter_moe
@@ -815,7 +822,8 @@ class Inkling2Experts(nn.Module):
             input_sp=input_sp,
             output_sp=output_sp,
             t_global=t_global,
-        ).out[: x.shape[0]]
+            halo_rows=halo_rows,
+        ).out[: x.shape[0] + halo_rows]
 
     def _should_use_grand_moe(self, x, *, input_sp: bool = False):
         if not (

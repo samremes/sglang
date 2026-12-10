@@ -15,6 +15,7 @@ from sglang.kernels.ops.moe.inkling2_route_hip import (
     route_topk_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.models.inkling_common.inkling2_moe import (
     BF16_COMBINE_MIN_TOKENS,
     RoutedOutput,
@@ -47,6 +48,8 @@ def prepare_experts(experts):
                 "Inkling2 AITER experts: incomplete reload, still missing "
                 f"{sorted(experts._aiter_checkpoint.keys() - experts.aiter_staged.keys())}"
             )
+        if envs.SGLANG_AITER_GRAND_MOE.get() and experts.w13_weight.is_cuda:
+            experts._get_grand_moe_runner().prepare()
         return
     if experts._identity is None:
         experts._identity = torch.arange(

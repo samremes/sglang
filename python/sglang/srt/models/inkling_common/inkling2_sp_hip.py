@@ -14,6 +14,7 @@ numerics: one INT4 quantization per sum instead of two per all-reduce, and the a
 through FP8.
 """
 
+import os
 from contextlib import contextmanager
 
 import msgspec
@@ -22,6 +23,7 @@ import torch
 from sglang.kernels.ops.communication import quick_rs_ag_hip
 from sglang.kernels.ops.communication.quick_rs_ag_hip import INT4, RAW, QuickRsAg
 from sglang.kernels.ops.quantization import inkling2_fp8_rows
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, is_hip
@@ -29,7 +31,22 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 # Short-convolution width - 1: the rows of history a window carries before its block.
 HALO = 3
 # Shorter extend steps keep the all-reduces: the gathers and the conv-state sync cost more than they save there.
+# With GrandMoE's fused IPC halo (zero NCCL / zero gather_rows), SP wins down to 2048 tokens.
 MIN_TOKENS = 8192
+GRAND_MOE_SP_MIN_TOKENS = 2048
+
+
+def _min_tokens() -> int:
+    env_val = os.environ.get("SGLANG_INKLING2_SP_MIN_TOKENS")
+    if env_val is not None:
+        return int(env_val)
+    if (
+        envs.SGLANG_AITER_GRAND_MOE.get()
+        and int(envs.SGLANG_AITER_GRAND_MOE_MIN_TOKENS.get())
+        <= GRAND_MOE_SP_MIN_TOKENS
+    ):
+        return GRAND_MOE_SP_MIN_TOKENS
+    return MIN_TOKENS
 # The q / k / v gather of a global layer (3 bf16 rows per token) is the largest call on the layers' instance.
 _GATHER_ROW_BYTES = 3 * 2
 
@@ -84,7 +101,7 @@ def wanted(hidden: int, conv_width: int, aiter_experts: bool) -> bool:
         and quick_rs_ag_hip.supported(world)
         and parallel.attn_tp_group.get_available_pynccl_comm() is not None
         and inkling2_moe_aiter.takes_quantized_input()
-        and _max_tokens(hidden, world) >= MIN_TOKENS
+        and _max_tokens(hidden, world) >= _min_tokens()
     )
 
 
@@ -315,7 +332,7 @@ def applies(forward_batch, tokens: int) -> bool:
     return (
         _COMMS is not None
         and forward_batch.forward_mode == ForwardMode.EXTEND
-        and MIN_TOKENS <= tokens <= _COMMS.max_tokens
+        and _min_tokens() <= tokens <= _COMMS.max_tokens
     )
 
 

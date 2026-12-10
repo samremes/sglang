@@ -312,6 +312,7 @@ class GrandMoeFlydslRunner:
         gate_mode: str | None = None,
         input_sp: bool | None = None,
         output_sp: bool | None = None,
+        halo_rows: int = 0,
         epilogue_mode: str | None = None,
         norm_weight: torch.Tensor | None = None,
         residual: torch.Tensor | None = None,
@@ -397,6 +398,8 @@ class GrandMoeFlydslRunner:
         }
         if _supports_kwarg(gm_mod.grand_moe, "gate_mode"):
             kwargs["gate_mode"] = eff_gate_mode
+        if halo_rows > 0 and _supports_kwarg(gm_mod.grand_moe, "halo_rows"):
+            kwargs["halo_rows"] = int(halo_rows)
 
         return gm_mod.grand_moe(
             x,
