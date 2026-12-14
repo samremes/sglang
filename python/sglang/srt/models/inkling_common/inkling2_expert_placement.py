@@ -84,35 +84,109 @@ def _load_placement(
     return placement
 
 
-def balance_slots(counts: list[int], ep_size: int) -> list[int]:
+def order_rank_for_dispatch_groups(
+    rank_experts: list[int],
+    counts: list[int],
+    dispatch_groups: int,
+    top_in_last: int | None = None,
+) -> list[int]:
+    """Order one rank's local slots for GrandMoE expert-group dispatch (``g_exp``).
+
+    Places ``top_in_last`` hottest experts (padded with coldest) in the last
+    group so earlier groups' GEMM1 compute hides their heavy dispatch wire,
+    assigns a light non-empty tier to ``G0`` for fast startup, and balances the
+    intermediate groups.
+    """
+    per_rank = len(rank_experts)
+    if dispatch_groups <= 1 or per_rank % dispatch_groups != 0:
+        return sorted(rank_experts)
+    group_size = per_rank // dispatch_groups
+    k_hot = (
+        max(1, min(group_size, group_size // 3))
+        if top_in_last is None
+        else max(1, min(group_size, int(top_in_last)))
+    )
+    desc = sorted(rank_experts, key=lambda e: (-counts[e], e))
+    pad = group_size - k_hot
+    last_group = desc[:k_hot] + (desc[per_rank - pad :] if pad > 0 else [])
+    rem = desc[k_hot : per_rank - pad]
+    n_early = dispatch_groups - 1
+    if n_early == 1:
+        return rem + last_group
+    early: list[list[int]] = [[] for _ in range(n_early)]
+    if len(rem) >= 2 * group_size:
+        early[0] = rem[-2 * group_size : -group_size]
+        rest = rem[: -2 * group_size] + rem[-group_size:]
+    else:
+        early[0] = rem[-group_size:]
+        rest = rem[:-group_size]
+    for idx, expert in enumerate(rest):
+        early[1 + (idx % (n_early - 1))].append(expert)
+    return [expert for grp in early for expert in grp] + last_group
+
+
+def balance_slots(
+    counts: list[int],
+    ep_size: int,
+    *,
+    dispatch_groups: int = 1,
+    top_in_last: int | None = None,
+) -> list[int]:
     """Physical slot order that evens per-rank routed load, holding E/ep experts
-    per rank. Greedy heuristic: heaviest expert first onto the least loaded rank."""
+    per rank. Greedy heuristic: heaviest expert first onto the least loaded rank.
+
+    When ``dispatch_groups > 1`` and ``(E / ep_size) % dispatch_groups == 0``,
+    orders each rank's local slots so expert-group dispatch overlaps cleanly.
+    """
     num_experts = len(counts)
     per_rank = num_experts // ep_size
     if per_rank * ep_size != num_experts:
         raise ValueError(f"{num_experts} experts do not divide across {ep_size} ranks")
     load = [0] * ep_size
     owned: list[list[int]] = [[] for _ in range(ep_size)]
-    for expert in sorted(range(num_experts), key=lambda e: -counts[e]):
+    for expert in sorted(range(num_experts), key=lambda e: (-counts[e], e)):
         rank = min(
             (r for r in range(ep_size) if len(owned[r]) < per_rank),
             key=lambda r: load[r],
         )
         owned[rank].append(expert)
         load[rank] += counts[expert]
-    return [expert for rank_experts in owned for expert in sorted(rank_experts)]
+    return [
+        expert
+        for rank_experts in owned
+        for expert in order_rank_for_dispatch_groups(
+            rank_experts, counts, dispatch_groups, top_in_last
+        )
+    ]
 
 
 def _main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--counts", required=True, help="per-layer routing counts JSON")
     parser.add_argument("--ep-size", type=int, required=True)
+    parser.add_argument(
+        "--dispatch-groups",
+        type=int,
+        default=1,
+        help="GrandMoE g_exp dispatch groups per rank (e.g. 6 for EP4/EP8); 1 = logical-ID order",
+    )
+    parser.add_argument(
+        "--top-in-last",
+        type=int,
+        default=None,
+        help="number of hottest local experts to place in the last dispatch group",
+    )
     parser.add_argument("--out", required=True, help="placement JSON to write")
     args = parser.parse_args()
     with open(args.counts) as f:
         counts = json.load(f)
     slots = {
-        layer: balance_slots(layer_counts, args.ep_size)
+        layer: balance_slots(
+            layer_counts,
+            args.ep_size,
+            dispatch_groups=args.dispatch_groups,
+            top_in_last=args.top_in_last,
+        )
         for layer, layer_counts in counts.items()
     }
     with open(args.out, "w") as f:

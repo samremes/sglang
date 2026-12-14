@@ -145,6 +145,7 @@ class Inkling2Gate(nn.Module):
         # Routed rows per physical slot for the dynamic expert placement (inkling2_eplb); None when it is off.
         self.eplb_counts = None
         self.eplb_counting = False
+        self.eplb_count_min_tokens = EPLB_COUNT_MIN_TOKENS
         # Always placed: the expert placement renumbers expert_slots at runtime, and a reload must follow it.
         for param in (self.weight, self.bias):
             if param is not None:
@@ -172,7 +173,7 @@ class Inkling2Gate(nn.Module):
         # The token count is fixed per captured graph, so a graph either always counts or never does.
         counts = (
             self.eplb_counts
-            if self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
+            if self.eplb_counting and x.shape[0] >= self.eplb_count_min_tokens
             else None
         )
         if self.topk == 8:
