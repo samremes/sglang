@@ -794,6 +794,7 @@ class Inkling2Experts(nn.Module):
         output_sp: bool = False,
         t_global: int | None = None,
         halo_rows: int = 0,
+        out: torch.Tensor | None = None,
     ):
         runner = self._get_grand_moe_runner()
         state = self.aiter_moe
@@ -823,6 +824,7 @@ class Inkling2Experts(nn.Module):
             output_sp=output_sp,
             t_global=t_global,
             halo_rows=halo_rows,
+            out=out,
         ).out[: x.shape[0] + halo_rows]
 
     def _should_use_grand_moe(self, x, *, input_sp: bool = False):

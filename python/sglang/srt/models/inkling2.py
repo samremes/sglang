@@ -618,7 +618,12 @@ class Inkling2CausalLLM(nn.Module):
 
     def _forward_sp(self, hidden, positions, forward_batch):
         conv_meta = get_attn_backend().conv_state_metadata(0, forward_batch)
-        with inkling2_sp_hip.step(forward_batch, hidden.shape[0], conv_meta) as sp:
+        with inkling2_sp_hip.step(
+            forward_batch,
+            hidden.shape[0],
+            conv_meta,
+            num_fused_layers=len(self.layers),
+        ) as sp:
             state = Inkling2AttnResState(self.attn_res, sp.window(hidden))
             for layer in self.layers:
                 layer(state, positions, forward_batch)

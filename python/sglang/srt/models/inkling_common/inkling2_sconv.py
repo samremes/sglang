@@ -154,6 +154,38 @@ class ShortConvolution(InklingShortConvolution):
         assert self.extend_residual and not self.is_dynamic
         meta = self._conv_state(forward_batch)
         cache = self._sconv_cache()
+        attention, partial = residual if residual is not None else (None, None)
+        if sp.consume_pending_fused_sconv():
+            from aiter.ops.flydsl.sp_short_conv import sp_fused_sconv
+
+            next_state = sp.alloc_next_state(cache)
+            output = sp_fused_sconv(
+                window,
+                self._weight_2d(),
+                cache,
+                next_state,
+                safe_idx=sp.conv["safe_idx"],
+                cache_mask=sp.conv["cache_mask"],
+                cu=sp.conv["cu"],
+                si=sp.conv["si"],
+                query_start_loc=sp.query_start_loc,
+                cache_indices=meta.cache_indices,
+                has_initial_state=meta.has_initial_state,
+                owned=sp.owned,
+                valid_rows=sp.shard,
+                ctx=sp.comms.sp_halo_ctx,
+                attention=attention,
+                partial=partial,
+                track_rows=sp.track_rows,
+                track_mask=(
+                    forward_batch.mamba_track_mask
+                    if sp.track_rows is not None
+                    else None
+                ),
+                use_residual=self.use_residual,
+            )
+            sp.stage_conv_state(cache, next_state=next_state)
+            return output
         if sp.track_rows is not None:
             fused_gather_scatter_to_sconv_cache(
                 hidden_states=window,
@@ -162,7 +194,6 @@ class ShortConvolution(InklingShortConvolution):
                 mask=forward_batch.mamba_track_mask,
                 dst_indices=meta.track_cache_indices,
             )
-        attention, partial = residual if residual is not None else (None, None)
         output = short_convolution(
             window,
             self._weight_2d(),

@@ -36,6 +36,18 @@ MIN_TOKENS = 8192
 GRAND_MOE_SP_MIN_TOKENS = 2048
 
 
+def _fused_mlp_sconv_enabled() -> bool:
+    return os.environ.get("SGLANG_INKLING2_SP_FUSED_MLP_SCONV", "0").strip() == "1"
+
+
+def _get_sp_short_conv_mod():
+    try:
+        from aiter.ops.flydsl import sp_short_conv as mod
+    except ImportError:
+        return None
+    return mod
+
+
 def _min_tokens() -> int:
     env_val = os.environ.get("SGLANG_INKLING2_SP_MIN_TOKENS")
     if env_val is not None:
@@ -65,6 +77,13 @@ class _Comms:
             group.cpu_group, max_tokens * hidden * _GATHER_ROW_BYTES, INT4
         )
         self.max_tokens = max_tokens
+        self.sp_halo_ctx = None
+        if _fused_mlp_sconv_enabled():
+            mod = _get_sp_short_conv_mod()
+            if mod is not None:
+                self.sp_halo_ctx = mod.get_or_create_sp_halo_ctx(
+                    group.device_group, model_dim=hidden, halo_rows=HALO
+                )
 
 
 _COMMS: _Comms | None = None
@@ -133,6 +152,62 @@ class SpStep(msgspec.Struct):
     owned: torch.Tensor  # slots whose source rows this rank owns, bool
     track_rows: torch.Tensor | None  # window rows of the track snapshots
     staged: list = []  # the conv caches this step wrote, in order
+    staged_next: list = []  # optional separate next_state [M, 3, D] per staged cache
+    num_fused_layers: int = 0
+    next_state_pool: torch.Tensor | None = None
+    next_state_idx: int = 0
+    pending_fused_sconv: bool = False
+
+    def can_use_fused_mlp_sconv(self, conv_module) -> bool:
+        """Whether the standalone 1-launch fused post-MoE sconv kernel applies.
+        Never gates on track_rows is None: captured prefill graphs always populate
+        inert track_rows and the kernel handles runtime-masked track_mask inline."""
+        halo_ctx = getattr(self.comms, "sp_halo_ctx", None)
+        if not (
+            _fused_mlp_sconv_enabled()
+            and halo_ctx is not None
+            and self.shard >= HALO
+            and getattr(conv_module, "extend_residual", False)
+            and not getattr(conv_module, "is_dynamic", False)
+            and conv_module.kernel_size[0] == HALO + 1
+            and _get_sp_short_conv_mod() is not None
+        ):
+            return False
+        cache = conv_module._sconv_cache()
+        return (
+            cache.dtype == torch.bfloat16
+            and cache.stride(2) == 1
+            and (cache.stride(0) * 2) % 16 == 0
+            and (cache.stride(1) * 2) % 16 == 0
+        )
+
+    def set_pending_fused_sconv(self, enabled: bool = True) -> None:
+        self.pending_fused_sconv = enabled
+
+    def consume_pending_fused_sconv(self) -> bool:
+        enabled = self.pending_fused_sconv
+        self.pending_fused_sconv = False
+        return enabled
+
+    def alloc_next_state(self, cache: torch.Tensor) -> torch.Tensor:
+        """Return a contiguous (M, HALO, D) staging view for a fused sconv layer."""
+        m = int(self.slots.shape[0])
+        shape_tail = tuple(cache.shape[1:])
+        if self.num_fused_layers > 0:
+            if (
+                self.next_state_pool is None
+                or self.next_state_pool.dtype != cache.dtype
+                or tuple(self.next_state_pool.shape[2:]) != shape_tail
+            ):
+                self.next_state_pool = cache.new_empty(
+                    (self.num_fused_layers, m, *shape_tail)
+                )
+                self.next_state_idx = 0
+            if self.next_state_idx < self.next_state_pool.shape[0]:
+                view = self.next_state_pool[self.next_state_idx]
+                self.next_state_idx += 1
+                return view
+        return cache.new_empty((m, *shape_tail))
 
     @property
     def padded(self) -> int:
@@ -201,15 +276,21 @@ class SpStep(msgspec.Struct):
             partial_sums.contiguous(), halo_rows=HALO
         )
 
-    def stage_conv_state(self, cache: torch.Tensor) -> None:
-        """After a conv module updated its cache from the window: its slots are read at sync time (each module
-        writes its cache once per forward, so they hold the same bytes then)."""
+    def stage_conv_state(
+        self, cache: torch.Tensor, next_state: torch.Tensor | None = None
+    ) -> None:
+        """Register a conv cache for end-of-step sync. When next_state is given
+        (shape [len(slots), HALO, D]), sync reads owned states from next_state
+        (leaving cache immutable during conv) and commits synced states into cache."""
+        while len(self.staged_next) < len(self.staged):
+            self.staged_next.append(None)
         self.staged.append(cache)
+        self.staged_next.append(next_state)
 
     def sync_conv_states(self) -> None:
         """Every rank's caches get every owner's states: one exact sum (one owner + zeros) over all modules. The
         caches are grouped into strided views of their conv-state pools, so each group takes one gather of the
-        slots and one write back instead of several kernels per module."""
+        slots (or direct view of staged next_states) and one write back instead of several kernels per module."""
         if not self.staged:
             return
         slots = self.slots.clamp(min=0)
@@ -219,12 +300,15 @@ class SpStep(msgspec.Struct):
         # Dead entries (padding sequences, untracked snapshots) rewrite the first live entry with its own value:
         # an index_put with duplicate indices is only deterministic when the duplicates carry equal values.
         index = torch.where(live, self.slots, self.slots.index_select(0, first))
-        pools = _pool_views(self.staged)
-        rows = (
-            torch.cat([pool[:, slots] for pool in pools])
-            if len(pools) > 1
-            else pools[0][:, slots]
-        )
+        next_states = list(self.staged_next)
+        if len(next_states) < len(self.staged):
+            next_states.extend([None] * (len(self.staged) - len(next_states)))
+        paired = _paired_pool_views(self.staged, next_states)
+        src_blocks = [
+            ns_pool if ns_pool is not None else cache_pool[:, slots]
+            for cache_pool, ns_pool in paired
+        ]
+        rows = torch.cat(src_blocks) if len(src_blocks) > 1 else src_blocks[0]
         extra = (1,) * (rows.dim() - 2)
         # Exact zeros from non-owners, whatever their slot holds, so the sum is the owner's value.
         zero = torch.zeros((), dtype=rows.dtype, device=rows.device)
@@ -233,9 +317,56 @@ class SpStep(msgspec.Struct):
             self.comms.pynccl.all_reduce(rows)
         rows = torch.where(live.view(1, -1, *extra), rows, rows.index_select(1, first))
         start = 0
-        for pool in pools:
-            pool[:, index] = rows[start : start + pool.shape[0]]
-            start += pool.shape[0]
+        for cache_pool, _ in paired:
+            cache_pool[:, index] = rows[start : start + cache_pool.shape[0]]
+            start += cache_pool.shape[0]
+
+
+def _paired_pool_views(
+    caches: list[torch.Tensor], next_states: list[torch.Tensor | None]
+) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
+    """Like _pool_views, preserving pairing between each cache view and its
+    optional immutable next_state staging view."""
+    groups: dict = {}
+    for cache, ns in zip(caches, next_states, strict=True):
+        key = (
+            cache.untyped_storage().data_ptr(),
+            tuple(cache.shape),
+            cache.stride(),
+            cache.dtype,
+            ns is not None,
+        )
+        groups.setdefault(key, []).append((cache, ns))
+    paired: list[tuple[torch.Tensor, torch.Tensor | None]] = []
+    for run in groups.values():
+        c_run = [c for c, _ in run]
+        ns_run = [ns for _, ns in run]
+        has_ns = ns_run[0] is not None
+        offsets = [cache.storage_offset() for cache in c_run]
+        stride = offsets[1] - offsets[0] if len(c_run) > 1 else 0
+        if (
+            len(c_run) > 1
+            and stride > 0
+            and all(b - a == stride for a, b in zip(offsets, offsets[1:]))
+        ):
+            head = c_run[0]
+            c_view = head.as_strided(
+                (len(c_run), *head.shape),
+                (stride, *head.stride()),
+                head.storage_offset(),
+            )
+            if has_ns:
+                ns_views = _pool_views(ns_run)
+                ns_view = (
+                    ns_views[0] if len(ns_views) == 1 else torch.cat(ns_views, dim=0)
+                )
+            else:
+                ns_view = None
+            paired.append((c_view, ns_view))
+        else:
+            for c, ns in run:
+                paired.append((c.unsqueeze(0), ns.unsqueeze(0) if ns is not None else None))
+    return paired
 
 
 def _pool_views(caches: list[torch.Tensor]) -> list[torch.Tensor]:
@@ -278,7 +409,7 @@ def _owner_mask(last_rows: torch.Tensor, shard: int, rank: int) -> torch.Tensor:
     return (last_rows // shard) == rank
 
 
-def _build_step(comms, tokens, meta, track_dst, track_mask):
+def _build_step(comms, tokens, meta, track_dst, track_mask, *, num_fused_layers: int = 0):
     world, rank = comms.world, comms.rank
     shard = -(-tokens // world)
     offset = 0 if rank == 0 else rank * shard - HALO
@@ -324,6 +455,8 @@ def _build_step(comms, tokens, meta, track_dst, track_mask):
         owned=owned,
         track_rows=track_rows,
         staged=[],
+        staged_next=[],
+        num_fused_layers=num_fused_layers,
     )
 
 
@@ -337,7 +470,7 @@ def applies(forward_batch, tokens: int) -> bool:
 
 
 @contextmanager
-def step(forward_batch, tokens: int, conv_meta):
+def step(forward_batch, tokens: int, conv_meta, *, num_fused_layers: int = 0):
     """Run the body as one SP forward; conv states are synchronized when it ends."""
     global _ACTIVE
     _ACTIVE = _build_step(
@@ -346,6 +479,7 @@ def step(forward_batch, tokens: int, conv_meta):
         conv_meta,
         conv_meta.track_cache_indices,
         forward_batch.mamba_track_mask,
+        num_fused_layers=num_fused_layers,
     )
     try:
         yield _ACTIVE

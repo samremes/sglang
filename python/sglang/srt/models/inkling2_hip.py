@@ -140,6 +140,28 @@ def sp_moe(layer, state, attention, sp):
         from sglang.srt.models.inkling_common.inkling2_sp_hip import HALO
 
         weights, ids = layer.mlp.gate(normed)
+        if sp.can_use_fused_mlp_sconv(layer.mlp_sconv):
+            l_rows = ((sp.shard + 31) // 32) * 32
+            out_win = normed.new_empty(
+                (l_rows + HALO, normed.shape[-1]), dtype=torch.bfloat16
+            )
+            out_block = (
+                out_win[:l_rows]
+                if sp.block_start == 0
+                else out_win[HALO : HALO + l_rows]
+            )
+            experts._forward_grand_moe(
+                normed,
+                weights,
+                ids,
+                input_sp=True,
+                output_sp=True,
+                t_global=sp.padded,
+                halo_rows=0,
+                out=out_block,
+            )
+            sp.set_pending_fused_sconv(True)
+            return out_win[: sp.window_rows]
         return experts._forward_grand_moe(
             normed,
             weights,
