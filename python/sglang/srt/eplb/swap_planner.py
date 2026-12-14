@@ -93,3 +93,92 @@ def source_slots(swaps: list[tuple[int, int]], num_experts: int) -> list[int]:
     for i, j in swaps:
         src[i], src[j] = src[j], src[i]
     return src
+
+
+def plan_dispatch_group_swaps(
+    load: np.ndarray,
+    num_local: int,
+    dispatch_groups: int,
+    *,
+    top_in_last: int | None = None,
+    max_changed_per_rank: int = 2 * MAX_SWAPS,
+    already_changed: list[int] | None = None,
+) -> list[tuple[int, int]]:
+    """Deterministic zero-NCCL intra-rank slot swaps for expert-group dispatch (``g_exp > 1``).
+
+    Moves each rank's ``top_in_last`` hottest experts into the last local group
+    ``G_{g-1}`` and evicts heavy experts out of ``G0`` into ``G1..G_{g-2}``,
+    preventing first-hit ``G0`` wire collapse while earlier groups' GEMM1 compute
+    hides the hottest experts' dispatch wire. Bounded so total changed slots per
+    rank (including ``already_changed`` from cross-rank swaps) never exceed
+    ``max_changed_per_rank``.
+    """
+    if dispatch_groups <= 1 or num_local % dispatch_groups != 0:
+        return []
+    load = load.astype(np.int64).copy()
+    ranks = load.size // num_local
+    group_size = num_local // dispatch_groups
+    k_hot = (
+        max(1, min(group_size, group_size // 3))
+        if top_in_last is None
+        else max(1, min(group_size, int(top_in_last)))
+    )
+    swaps: list[tuple[int, int]] = []
+    for r in range(ranks):
+        base = r * num_local
+        local = load[base : base + num_local]
+        if int(local.max()) <= int(local.min()):
+            continue
+        used_before = already_changed[r] if already_changed is not None else 0
+        budget = max(0, (max_changed_per_rank - used_before) // 2)
+        if budget == 0:
+            continue
+
+        order_desc = np.argsort(-local, kind="stable")
+        hot_set = {int(i) for i in order_desc[:k_hot]}
+        g_last_start = num_local - group_size
+
+        hot_outside = [int(i) for i in order_desc[:k_hot] if int(i) < g_last_start]
+        last_non_hot_asc = sorted(
+            (i for i in range(g_last_start, num_local) if i not in hot_set),
+            key=lambda i: (int(local[i]), i),
+        )
+        last_non_hot_desc = list(reversed(last_non_hot_asc))
+
+        did = 0
+        for src_i in hot_outside:
+            if did >= budget or not last_non_hot_asc:
+                break
+            if src_i < group_size:
+                dst_j = last_non_hot_asc[0]
+                if int(local[src_i]) <= int(local[dst_j]):
+                    continue
+                last_non_hot_asc.pop(0)
+                last_non_hot_desc.remove(dst_j)
+            else:
+                dst_j = last_non_hot_desc[0]
+                if int(local[src_i]) <= int(local[dst_j]):
+                    continue
+                last_non_hot_desc.pop(0)
+                last_non_hot_asc.remove(dst_j)
+            local[src_i], local[dst_j] = local[dst_j], local[src_i]
+            swaps.append((base + src_i, base + dst_j))
+            did += 1
+
+        if did < budget and dispatch_groups >= 3:
+            g0_desc = sorted(range(group_size), key=lambda i: (-int(local[i]), i))
+            mid_asc = sorted(
+                range(group_size, g_last_start), key=lambda i: (int(local[i]), i)
+            )
+            med_val = int(np.median(local))
+            for g0_i in g0_desc:
+                if did >= budget or not mid_asc:
+                    break
+                mid_j = mid_asc[0]
+                if int(local[g0_i]) <= max(int(local[mid_j]) * 2, med_val):
+                    break
+                mid_asc.pop(0)
+                local[g0_i], local[mid_j] = local[mid_j], local[g0_i]
+                swaps.append((base + g0_i, base + mid_j))
+                did += 1
+    return swaps

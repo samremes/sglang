@@ -1873,5 +1873,61 @@ def test_eplb_create_names_what_it_needs(monkeypatch):
             create(**kwargs)
 
 
+def test_balance_slots_dispatch_groups_places_hot_experts_last():
+    """With dispatch_groups=6 on 384 experts / EP4 (96/rank, 16/group), each rank's
+    hottest super-experts land in the last group G5 and never in G0."""
+    counts = [i * 3 for i in range(384)]
+    for super_e in (0, 5, 10, 15, 20, 25, 30, 35):
+        counts[super_e] = 50000 - super_e * 100
+    slots = placement.balance_slots(counts, ep_size=4, dispatch_groups=6, top_in_last=4)
+    assert sorted(slots) == list(range(384))
+    rank_loads = [sum(counts[e] for e in slots[r * 96 : (r + 1) * 96]) for r in range(4)]
+    assert max(rank_loads) / (sum(rank_loads) / 4.0) < 1.02
+    for r in range(4):
+        local = slots[r * 96 : (r + 1) * 96]
+        top4 = set(sorted(local, key=lambda e: -counts[e])[:4])
+        assert top4.isdisjoint(set(local[:16]))
+        assert top4.issubset(set(local[-16:]))
+
+
+def test_eplb_sp_prefill_counts_all_ranks_at_sharded_threshold(monkeypatch):
+    """Under SP prefill (#55927), every rank routes S = T/world tokens, so all ranks
+    must count with threshold COUNT_MIN_TOKENS // world instead of only rank 0 at 8192."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    monkeypatch.setattr(eplb.InklingExpertPlacement, "_p2p_group", lambda self: None)
+    monkeypatch.setattr(eplb.InklingExpertPlacement, "_warm", lambda self: None)
+    monkeypatch.setattr(eplb.torch.cuda, "Stream", lambda device=None: None)
+
+    def make_moe():
+        w = torch.zeros(96, 8, dtype=torch.uint8)
+        experts = SimpleNamespace(
+            w13_weight=w,
+            w13_scale=w,
+            w2_weight=w,
+            w2_scale=w,
+            w13_amax=w,
+            w2_amax=w,
+            num_global_experts=384,
+        )
+        gate = SimpleNamespace(weight=torch.zeros(384, 8))
+        return SimpleNamespace(experts=experts, gate=gate)
+
+    # Non-SP rank 1 does not count; SP rank 1 does, at COUNT_MIN_TOKENS // 4.
+    grp = SimpleNamespace(rank_in_group=1, world_size=4, ranks=[0, 1, 2, 3])
+    m_nonsp = make_moe()
+    eplb.InklingExpertPlacement([m_nonsp], grp, sp_prefill=False, dispatch_groups=1)
+    assert m_nonsp.gate.eplb_counting is False
+    assert m_nonsp.gate.eplb_count_min_tokens == eplb.COUNT_MIN_TOKENS
+
+    m_sp = make_moe()
+    ctrl_sp = eplb.InklingExpertPlacement(
+        [m_sp], grp, sp_prefill=True, dispatch_groups=6
+    )
+    assert m_sp.gate.eplb_counting is True
+    assert m_sp.gate.eplb_count_min_tokens == eplb.COUNT_MIN_TOKENS // 4
+    assert ctrl_sp.dispatch_groups == 6
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

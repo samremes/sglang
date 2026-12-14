@@ -17,6 +17,7 @@ runner's on_forward_end, outside graphs, the same forward on every rank.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 
@@ -24,7 +25,13 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from sglang.srt.eplb.swap_planner import MAX_SWAPS, plan_swaps, source_slots
+from sglang.srt.environ import envs
+from sglang.srt.eplb.swap_planner import (
+    MAX_SWAPS,
+    plan_dispatch_group_swaps,
+    plan_swaps,
+    source_slots,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 
@@ -36,6 +43,52 @@ REFIT_TOKENS = 524288
 APPLY_DELAY = 64
 # Only prefill steps of at least this many tokens are counted (decode steps do not set the prefill imbalance).
 COUNT_MIN_TOKENS = 8192
+# Default expert-group count matching GrandMoE r13 (GRAND_MOE_DISP_GRP=6).
+DEFAULT_GRAND_MOE_DISPATCH_GROUPS = 6
+
+
+def _resolve_dispatch_groups(num_local: int, dispatch_groups: int | None) -> int:
+    if dispatch_groups is None:
+        gm_env = getattr(envs, "SGLANG_AITER_GRAND_MOE", None)
+        if gm_env is None or not gm_env.get():
+            return 1
+        raw = os.environ.get("GRAND_MOE_DISP_GRP", "").strip()
+        if raw:
+            try:
+                dispatch_groups = int(raw)
+            except ValueError:
+                return 1
+        elif os.environ.get("GRAND_MOE_R13_ALL", "1").strip() == "0":
+            return 1
+        else:
+            dispatch_groups = DEFAULT_GRAND_MOE_DISPATCH_GROUPS
+    if dispatch_groups <= 1 or num_local % dispatch_groups != 0:
+        return 1
+    return int(dispatch_groups)
+
+
+def _plan_layer_source_slots(
+    load: np.ndarray, num_local: int, dispatch_groups: int
+) -> list[int]:
+    swaps = plan_swaps(load=load, num_local=num_local)
+    num_experts = int(load.size)
+    src = source_slots(swaps=swaps, num_experts=num_experts)
+    if dispatch_groups > 1 and num_local % dispatch_groups == 0:
+        ranks = num_experts // num_local
+        already_changed = [
+            sum(src[r * num_local + k] != r * num_local + k for k in range(num_local))
+            for r in range(ranks)
+        ]
+        local_swaps = plan_dispatch_group_swaps(
+            load=load[src],
+            num_local=num_local,
+            dispatch_groups=dispatch_groups,
+            max_changed_per_rank=2 * MAX_SWAPS,
+            already_changed=already_changed,
+        )
+        if local_swaps:
+            src = source_slots(swaps=swaps + local_swaps, num_experts=num_experts)
+    return src
 
 
 def _expert_tensors(experts):
@@ -56,19 +109,36 @@ def _expert_tensors(experts):
 
 
 class InklingExpertPlacement:
-    def __init__(self, moes, group):
+    def __init__(
+        self,
+        moes,
+        group,
+        *,
+        sp_prefill: bool = False,
+        dispatch_groups: int | None = None,
+    ):
         self.moes = moes
         self.group = group
         self.num_local = moes[0].experts.w13_weight.shape[0]
         self.num_experts = moes[0].experts.num_global_experts
         self.device = moes[0].gate.weight.device
+        self.sp_prefill = sp_prefill
+        self.dispatch_groups = _resolve_dispatch_groups(self.num_local, dispatch_groups)
         # Without SP every rank routes every row, so one rank's counts are the global counts.
-        counting = group.rank_in_group == 0
+        # Under SP prefill each rank routes S = T_global / world rows, so every rank counts
+        # with threshold COUNT_MIN_TOKENS // world and _start_plan() sums them via all_reduce.
+        counting = True if sp_prefill else (group.rank_in_group == 0)
+        self.gate_count_min_tokens = (
+            max(1, COUNT_MIN_TOKENS // group.world_size)
+            if sp_prefill
+            else COUNT_MIN_TOKENS
+        )
         for moe in moes:
             moe.gate.eplb_counts = torch.zeros(
                 self.num_experts, dtype=torch.int32, device=self.device
             )
             moe.gate.eplb_counting = counting
+            moe.gate.eplb_count_min_tokens = self.gate_count_min_tokens
         # A rank receives at most one expert per slot that changes on it: <= 2 per swap.
         slot_bytes = max(
             sum(t.shape[1] for t in _expert_tensors(m.experts)) for m in moes
@@ -91,7 +161,8 @@ class InklingExpertPlacement:
         self.refits = 0
         logger.info(
             f"Inkling2 EPLB on: {len(moes)} MoE layers, {self.num_local} slots x {group.world_size} ranks, refit "
-            f"every {REFIT_TOKENS} counted tokens (steps >= {COUNT_MIN_TOKENS}), staging "
+            f"every {REFIT_TOKENS} counted tokens (steps >= {COUNT_MIN_TOKENS}, "
+            f"sp_prefill={self.sp_prefill}, dispatch_groups={self.dispatch_groups}), staging "
             f"{self.staging.numel() / 2**20:.0f} MiB"
         )
 
@@ -159,7 +230,10 @@ class InklingExpertPlacement:
             saved = gate.eplb_counts, gate.eplb_counting
             gate.eplb_counts, gate.eplb_counting = torch.zeros_like(saved[0]), True
             try:
-                for rows in (COUNT_MIN_TOKENS, COUNT_MIN_TOKENS + 1):
+                for rows in (
+                    self.gate_count_min_tokens,
+                    self.gate_count_min_tokens + 1,
+                ):
                     gate(
                         torch.zeros(
                             rows,
@@ -226,9 +300,10 @@ class InklingExpertPlacement:
                 ready.synchronize()
                 loads = self.pinned.numpy().copy()
                 srcs = [
-                    source_slots(
-                        swaps=plan_swaps(load=load, num_local=self.num_local),
-                        num_experts=self.num_experts,
+                    _plan_layer_source_slots(
+                        load=load,
+                        num_local=self.num_local,
+                        dispatch_groups=self.dispatch_groups,
                     )
                     for load in loads
                 ]
@@ -348,7 +423,12 @@ def _renumber(moe, src, num_experts) -> None:
     gate.expert_slots = experts.expert_slots
 
 
-def create(moes):
+def create(
+    moes,
+    *,
+    sp_prefill: bool = False,
+    dispatch_groups: int | None = None,
+):
     """The placement controller for --enable-eplb; raises where it cannot run, so the flag never silently does nothing."""
     parallel = get_parallel()
     group = parallel.tp_group
@@ -371,4 +451,9 @@ def create(moes):
     missing = [need for failed, need in unmet if failed]
     if missing:
         raise ValueError(f"--enable-eplb on Inkling-2 needs {'; '.join(missing)}")
-    return InklingExpertPlacement(moes=moes, group=group)
+    kwargs = {}
+    if sp_prefill:
+        kwargs["sp_prefill"] = True
+    if dispatch_groups is not None:
+        kwargs["dispatch_groups"] = dispatch_groups
+    return InklingExpertPlacement(moes=moes, group=group, **kwargs)

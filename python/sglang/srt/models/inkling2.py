@@ -1081,8 +1081,11 @@ class Inkling2ForConditionalGeneration(nn.Module):
         ):
             from sglang.srt.models.inkling_common import inkling2_eplb
 
+            sp_prefill = bool(getattr(getattr(self, "llm", None), "sp_prefill", False))
+            kwargs = {"sp_prefill": True} if sp_prefill else {}
             self.expert_placement = inkling2_eplb.create(
-                [m for m in self.modules() if isinstance(m, Inkling2MoE)]
+                [m for m in self.modules() if isinstance(m, Inkling2MoE)],
+                **kwargs,
             )
 
     def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
