@@ -573,9 +573,22 @@ class Inkling2CausalLLM(nn.Module):
             return self._forward_sp(hidden, positions, forward_batch)
         state = Inkling2AttnResState(self.attn_res, hidden)
         if self.config.loop_config is None:
-            for i, layer in enumerate(self.layers):
-                self._capture(captures, i, state)
-                layer(state, positions, forward_batch)
+            mode = forward_batch.forward_mode
+            non_sp_meta = (
+                get_attn_backend().conv_state_metadata(0, forward_batch)
+                if (
+                    inkling2_sp_hip._fused_sconv_enabled()
+                    and mode.is_extend()
+                    and not mode.is_target_verify()
+                )
+                else None
+            )
+            with inkling2_sp_hip.non_sp_sconv_step(
+                forward_batch, non_sp_meta, num_fused_layers=2 * len(self.layers)
+            ):
+                for i, layer in enumerate(self.layers):
+                    self._capture(captures, i, state)
+                    layer(state, positions, forward_batch)
         else:
             state = self._run_loop(state, positions, forward_batch, captures)
         hidden = None
@@ -622,7 +635,7 @@ class Inkling2CausalLLM(nn.Module):
             forward_batch,
             hidden.shape[0],
             conv_meta,
-            num_fused_layers=len(self.layers),
+            num_fused_layers=2 * len(self.layers),
         ) as sp:
             state = Inkling2AttnResState(self.attn_res, sp.window(hidden))
             for layer in self.layers:

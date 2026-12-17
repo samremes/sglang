@@ -121,12 +121,42 @@ class ShortConvolution(InklingShortConvolution):
             weight, dynamic_weights = self._weight_2d(), None
         decode, verify = mode.is_decode(), mode.is_target_verify()
         extend = not decode and not verify
+        assert residual is None or (extend and self.extend_residual)
+        attention, partial = residual if residual is not None else (None, None)
+        if extend and not self.is_dynamic:
+            from sglang.srt.models.inkling_common import inkling2_sp_hip
+
+            non_sp = inkling2_sp_hip.active_non_sp()
+            if non_sp is not None and non_sp.can_use(
+                self, hidden_states, attention, partial
+            ):
+                from aiter.ops.flydsl.sp_short_conv import sp_fused_sconv
+
+                next_state = non_sp.alloc_next_state(cache)
+                output = sp_fused_sconv(
+                    hidden_states,
+                    weight,
+                    cache,
+                    next_state,
+                    si=meta.precomputed["si"],
+                    query_start_loc=meta.query_start_loc,
+                    cache_indices=meta.cache_indices,
+                    has_initial_state=meta.has_initial_state,
+                    owned=non_sp.owned,
+                    valid_rows=hidden_states.shape[0],
+                    ctx=None,
+                    attention=attention,
+                    partial=partial,
+                    track_rows=non_sp.track_rows,
+                    track_mask=non_sp.track_mask,
+                    use_residual=self.use_residual,
+                )
+                non_sp.stage(cache, next_state)
+                return output
         if extend:
             self._prepare_extend_sconv_cache(
                 forward_batch, cache, hidden_states, meta.track_conv_indices
             )
-        assert residual is None or (extend and self.extend_residual)
-        attention, partial = residual if residual is not None else (None, None)
         output = short_convolution(
             hidden_states,
             weight,
@@ -155,7 +185,8 @@ class ShortConvolution(InklingShortConvolution):
         meta = self._conv_state(forward_batch)
         cache = self._sconv_cache()
         attention, partial = residual if residual is not None else (None, None)
-        if sp.consume_pending_fused_sconv():
+        pending_ipc = sp.consume_pending_fused_sconv()
+        if pending_ipc or sp.can_use_fused_local_sconv(self):
             from aiter.ops.flydsl.sp_short_conv import sp_fused_sconv
 
             next_state = sp.alloc_next_state(cache)
@@ -164,16 +195,13 @@ class ShortConvolution(InklingShortConvolution):
                 self._weight_2d(),
                 cache,
                 next_state,
-                safe_idx=sp.conv["safe_idx"],
-                cache_mask=sp.conv["cache_mask"],
-                cu=sp.conv["cu"],
                 si=sp.conv["si"],
                 query_start_loc=sp.query_start_loc,
                 cache_indices=meta.cache_indices,
                 has_initial_state=meta.has_initial_state,
                 owned=sp.owned,
-                valid_rows=sp.shard,
-                ctx=sp.comms.sp_halo_ctx,
+                valid_rows=sp.shard if pending_ipc else sp.window_rows,
+                ctx=sp.comms.sp_halo_ctx if pending_ipc else None,
                 attention=attention,
                 partial=partial,
                 track_rows=sp.track_rows,

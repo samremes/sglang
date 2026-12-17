@@ -36,8 +36,14 @@ MIN_TOKENS = 8192
 GRAND_MOE_SP_MIN_TOKENS = 2048
 
 
-def _fused_mlp_sconv_enabled() -> bool:
-    return os.environ.get("SGLANG_INKLING2_SP_FUSED_MLP_SCONV", "0").strip() == "1"
+def _fused_sconv_enabled() -> bool:
+    return (
+        os.environ.get("SGLANG_INKLING2_FUSED_SCONV", "0").strip() == "1"
+        or os.environ.get("SGLANG_INKLING2_SP_FUSED_MLP_SCONV", "0").strip() == "1"
+    )
+
+
+_fused_mlp_sconv_enabled = _fused_sconv_enabled
 
 
 def _get_sp_short_conv_mod():
@@ -88,6 +94,7 @@ class _Comms:
 
 _COMMS: _Comms | None = None
 _ACTIVE: "SpStep | None" = None
+_ACTIVE_NON_SP: "NonSpSconvStep | None" = None
 
 
 def _max_tokens(hidden: int, world: int) -> int:
@@ -136,6 +143,10 @@ def active() -> "SpStep | None":
     return _ACTIVE
 
 
+def active_non_sp() -> "NonSpSconvStep | None":
+    return _ACTIVE_NON_SP
+
+
 class SpStep(msgspec.Struct):
     """One SP forward: the row layout, the window's conv metadata and the conv-state staging."""
 
@@ -158,14 +169,11 @@ class SpStep(msgspec.Struct):
     next_state_idx: int = 0
     pending_fused_sconv: bool = False
 
-    def can_use_fused_mlp_sconv(self, conv_module) -> bool:
-        """Whether the standalone 1-launch fused post-MoE sconv kernel applies.
-        Never gates on track_rows is None: captured prefill graphs always populate
-        inert track_rows and the kernel handles runtime-masked track_mask inline."""
-        halo_ctx = getattr(self.comms, "sp_halo_ctx", None)
+    def can_use_fused_local_sconv(self, conv_module) -> bool:
+        """Whether the standalone 1-launch fused sconv kernel applies locally (ctx=None,
+        zero IPC) when the window's halo rows are already populated (e.g. SP attn_sconv)."""
         if not (
-            _fused_mlp_sconv_enabled()
-            and halo_ctx is not None
+            _fused_sconv_enabled()
             and self.shard >= HALO
             and getattr(conv_module, "extend_residual", False)
             and not getattr(conv_module, "is_dynamic", False)
@@ -179,6 +187,15 @@ class SpStep(msgspec.Struct):
             and cache.stride(2) == 1
             and (cache.stride(0) * 2) % 16 == 0
             and (cache.stride(1) * 2) % 16 == 0
+        )
+
+    def can_use_fused_mlp_sconv(self, conv_module) -> bool:
+        """Whether the standalone 1-launch fused post-MoE sconv kernel applies.
+        Never gates on track_rows is None: captured prefill graphs always populate
+        inert track_rows and the kernel handles runtime-masked track_mask inline."""
+        return (
+            getattr(self.comms, "sp_halo_ctx", None) is not None
+            and self.can_use_fused_local_sconv(conv_module)
         )
 
     def set_pending_fused_sconv(self, enabled: bool = True) -> None:
@@ -486,3 +503,136 @@ def step(forward_batch, tokens: int, conv_meta, *, num_fused_layers: int = 0):
         _ACTIVE.sync_conv_states()
     finally:
         _ACTIVE = None
+
+
+class NonSpSconvStep(msgspec.Struct):
+    """One non-SP prefill/extend step using sp_fused_sconv(ctx=None) with batched
+    end-of-step conv-state commit (keeps sconv_cache strictly read-only during conv)."""
+
+    slots: torch.Tensor
+    owned: torch.Tensor
+    track_rows: torch.Tensor | None
+    track_mask: torch.Tensor | None
+    staged: list = []
+    staged_next: list = []
+    num_fused_layers: int = 0
+    next_state_pool: torch.Tensor | None = None
+    next_state_idx: int = 0
+
+    def can_use(self, conv_module, hidden_states, attention, partial) -> bool:
+        if not (
+            getattr(conv_module, "extend_residual", False)
+            and not getattr(conv_module, "is_dynamic", False)
+            and conv_module.kernel_size[0] == HALO + 1
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and hidden_states.shape[-1] % 8 == 0
+        ):
+            return False
+        if attention is not None and (
+            attention.dtype != torch.bfloat16 or not attention.is_contiguous()
+        ):
+            return False
+        if partial is not None and (
+            partial.dtype not in (torch.bfloat16, torch.float32)
+            or not partial.is_contiguous()
+        ):
+            return False
+        cache = conv_module._sconv_cache()
+        return (
+            cache.dtype == torch.bfloat16
+            and cache.stride(2) == 1
+            and (cache.stride(0) * 2) % 16 == 0
+            and (cache.stride(1) * 2) % 16 == 0
+        )
+
+    def alloc_next_state(self, cache: torch.Tensor) -> torch.Tensor:
+        m = int(self.slots.shape[0])
+        shape_tail = tuple(cache.shape[1:])
+        if self.num_fused_layers > 0:
+            if (
+                self.next_state_pool is None
+                or self.next_state_pool.dtype != cache.dtype
+                or tuple(self.next_state_pool.shape[2:]) != shape_tail
+            ):
+                self.next_state_pool = cache.new_empty(
+                    (self.num_fused_layers, m, *shape_tail)
+                )
+                self.next_state_idx = 0
+            if self.next_state_idx < self.next_state_pool.shape[0]:
+                view = self.next_state_pool[self.next_state_idx]
+                self.next_state_idx += 1
+                return view
+        return cache.new_empty((m, *shape_tail))
+
+    def stage(self, cache: torch.Tensor, next_state: torch.Tensor) -> None:
+        self.staged.append(cache)
+        self.staged_next.append(next_state)
+
+    def commit_conv_states(self) -> None:
+        """Commit staged next_state slots back into each conv-state pool in one
+        vectorized scatter per pool (CUDAGraph-safe, no host sync)."""
+        if not self.staged:
+            return
+        safe_slots = self.slots.clamp(min=0)
+        live = self.slots >= 0
+        first = torch.argmax(live.to(torch.int32)).view(1)
+        first_slot = safe_slots.index_select(0, first)
+        index = torch.where(live, safe_slots, first_slot)
+        for cache_pool, ns_pool in _paired_pool_views(self.staged, self.staged_next):
+            first_val = torch.where(
+                live.index_select(0, first).view(1, 1, 1, 1),
+                ns_pool.index_select(1, first),
+                cache_pool[:, first_slot],
+            )
+            rows = torch.where(live.view(1, -1, 1, 1), ns_pool, first_val)
+            cache_pool[:, index] = rows
+
+
+@contextmanager
+def non_sp_sconv_step(forward_batch, conv_meta, *, num_fused_layers: int = 0):
+    """Enable fused single-GPU (ctx=None) short convolution for a non-SP extend step."""
+    global _ACTIVE_NON_SP
+    mode = forward_batch.forward_mode
+    if not (
+        _fused_sconv_enabled()
+        and is_hip()
+        and is_gfx95_supported()
+        and mode.is_extend()
+        and not mode.is_target_verify()
+        and conv_meta is not None
+        and _get_sp_short_conv_mod() is not None
+    ):
+        yield None
+        return
+    qsl = conv_meta.query_start_loc.long()
+    seq_lens = qsl[1:] - qsl[:-1]
+    slots = conv_meta.cache_indices.long().clone()
+    slots = torch.where(seq_lens > 0, slots, torch.full_like(slots, -1))
+    owned = torch.ones_like(slots, dtype=torch.bool)
+    track_rows = None
+    track_mask = None
+    if conv_meta.track_conv_indices is not None:
+        track_rows = conv_meta.track_conv_indices.long()
+        track_mask = forward_batch.mamba_track_mask
+        dst = torch.where(
+            track_mask,
+            conv_meta.track_cache_indices.long(),
+            torch.full_like(conv_meta.track_cache_indices.long(), -1),
+        )
+        slots = torch.cat([slots, dst])
+        owned = torch.cat([owned, torch.ones_like(dst, dtype=torch.bool)])
+    _ACTIVE_NON_SP = NonSpSconvStep(
+        slots=slots,
+        owned=owned,
+        track_rows=track_rows,
+        track_mask=track_mask,
+        staged=[],
+        staged_next=[],
+        num_fused_layers=num_fused_layers,
+    )
+    try:
+        yield _ACTIVE_NON_SP
+        _ACTIVE_NON_SP.commit_conv_states()
+    finally:
+        _ACTIVE_NON_SP = None
