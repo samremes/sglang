@@ -737,7 +737,10 @@ class Inkling2Experts(nn.Module):
         if x.shape[0] == 0:
             return x
         if self._should_use_grand_moe(x):
-            return self._forward_grand_moe(x, weights, ids)
+            out = self._forward_grand_moe(x, weights, ids)
+            if not combine:
+                return RoutedOutput(out, None, 0)
+            return out
         if self.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import (
                 forward_experts,
@@ -1447,8 +1450,6 @@ class Inkling2MoE(nn.Module):
             out = self.experts._forward_grand_moe(x, weights, ids)
             if not combine and get_parallel().moe_tp_size == 1:
                 return RoutedOutput(out, None, 0)
-            if get_parallel().moe_tp_size > 1:
-                out = all_reduce(out, get_parallel().moe_tp_group)
             return out
         if self.experts.uses_hip_path():
             from sglang.srt.models.inkling_common.inkling2_moe_hip import moe_forward

@@ -160,9 +160,12 @@ def test_should_use_grand_moe_eligibility(monkeypatch):
     monkeypatch.setenv("SGLANG_AITER_GRAND_MOE", "1")
     monkeypatch.delenv("SGLANG_AITER_GRAND_MOE_MIN_TOKENS", raising=False)
 
-    # Default threshold 1024, supported model_dims, dtypes, gate_modes, acts
+    # Default threshold 512, supported model_dims, dtypes, gate_modes, acts
     assert not gm.should_use_grand_moe(
-        1023, model_dim=3584, inter_dim=384, check_available=False
+        511, model_dim=3584, inter_dim=384, check_available=False
+    )
+    assert gm.should_use_grand_moe(
+        512, model_dim=3584, inter_dim=384, check_available=False
     )
     assert gm.should_use_grand_moe(
         1024, model_dim=3584, inter_dim=384, check_available=False
