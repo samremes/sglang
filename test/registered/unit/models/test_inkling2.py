@@ -1890,17 +1890,32 @@ def test_balance_slots_dispatch_groups_places_hot_experts_last():
         assert top4.issubset(set(local[-16:]))
 
 
-def test_eplb_sp_prefill_counts_all_ranks_at_sharded_threshold(monkeypatch):
-    """Under SP prefill (#55927), every rank routes S = T/world tokens, so all ranks
-    must count with threshold COUNT_MIN_TOKENS // world instead of only rank 0 at 8192."""
+def test_eplb_sp_prefill_counts_only_sp_at_sharded_threshold(monkeypatch):
+    """Under SP prefill (#55927), SP steps (is_sp=True) count on all ranks at
+    COUNT_MIN_TOKENS // world, while non-SP steps (is_sp=False) still count ONLY
+    on rank 0 at COUNT_MIN_TOKENS (preventing 8x EP8 over-counting for T=1024..8192)."""
     from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+    from sglang.srt.models.inkling_common import inkling2_moe as imoe
 
     monkeypatch.setattr(eplb.InklingExpertPlacement, "_p2p_group", lambda self: None)
     monkeypatch.setattr(eplb.InklingExpertPlacement, "_warm", lambda self: None)
     monkeypatch.setattr(eplb.torch.cuda, "Stream", lambda device=None: None)
 
-    def make_moe():
-        w = torch.zeros(96, 8, dtype=torch.uint8)
+    recorded_counts = []
+
+    def fake_route_topk(partials, bias, topk, route_scale, one, counts):
+        recorded_counts.append(counts is not None)
+        t = partials.shape[1]
+        return (
+            torch.zeros(t, topk),
+            torch.zeros(t, topk, dtype=torch.int32),
+            torch.ones(t, topk),
+        )
+
+    monkeypatch.setattr(imoe, "route_topk", fake_route_topk)
+
+    def make_moe(num_local=48):
+        w = torch.zeros(num_local, 8, dtype=torch.uint8)
         experts = SimpleNamespace(
             w13_weight=w,
             w13_scale=w,
@@ -1910,23 +1925,55 @@ def test_eplb_sp_prefill_counts_all_ranks_at_sharded_threshold(monkeypatch):
             w2_amax=w,
             num_global_experts=384,
         )
-        gate = SimpleNamespace(weight=torch.zeros(384, 8))
+        cfg = SimpleNamespace(
+            num_experts_per_tok=8,
+            route_scale=1.0,
+            n_routed_experts=384,
+            hidden_size=8,
+            use_gate_bias=True,
+        )
+        gate = imoe.Inkling2Gate(cfg)
+        gate.partials = lambda x: torch.zeros(1, x.shape[0], 384)
         return SimpleNamespace(experts=experts, gate=gate)
 
-    # Non-SP rank 1 does not count; SP rank 1 does, at COUNT_MIN_TOKENS // 4.
-    grp = SimpleNamespace(rank_in_group=1, world_size=4, ranks=[0, 1, 2, 3])
+    # Non-SP mode (sp_prefill=False): rank 1 never counts.
+    grp_r1 = SimpleNamespace(rank_in_group=1, world_size=8, ranks=list(range(8)))
     m_nonsp = make_moe()
-    eplb.InklingExpertPlacement([m_nonsp], grp, sp_prefill=False, dispatch_groups=1)
+    eplb.InklingExpertPlacement([m_nonsp], grp_r1, sp_prefill=False, dispatch_groups=1)
     assert m_nonsp.gate.eplb_counting is False
+    assert m_nonsp.gate.eplb_sp_counting is False
     assert m_nonsp.gate.eplb_count_min_tokens == eplb.COUNT_MIN_TOKENS
 
-    m_sp = make_moe()
-    ctrl_sp = eplb.InklingExpertPlacement(
-        [m_sp], grp, sp_prefill=True, dispatch_groups=6
-    )
-    assert m_sp.gate.eplb_counting is True
-    assert m_sp.gate.eplb_count_min_tokens == eplb.COUNT_MIN_TOKENS // 4
-    assert ctrl_sp.dispatch_groups == 6
+    # EP8 with sp_prefill=True: check both rank 0 and rank 3 through Inkling2Gate.forward().
+    def check_gate_counts(rank, rows, *, is_sp):
+        recorded_counts.clear()
+        grp = SimpleNamespace(rank_in_group=rank, world_size=8, ranks=list(range(8)))
+        m = make_moe()
+        ctrl = eplb.InklingExpertPlacement([m], grp, sp_prefill=True, dispatch_groups=6)
+        assert ctrl.dispatch_groups == 6
+        assert m.gate.eplb_counting is (rank == 0)
+        assert m.gate.eplb_count_min_tokens == eplb.COUNT_MIN_TOKENS
+        assert m.gate.eplb_sp_counting is True
+        assert m.gate.eplb_sp_count_min_tokens == eplb.COUNT_MIN_TOKENS // 8
+        m.gate(torch.zeros(rows, 8), is_sp=is_sp)
+        return recorded_counts[-1]
+
+    # EP8 non-SP T=1024..4096: must NOT count on any rank.
+    for t_nonsp in (1024, 2048, 4096):
+        assert check_gate_counts(0, t_nonsp, is_sp=False) is False
+        assert check_gate_counts(3, t_nonsp, is_sp=False) is False
+
+    # EP8 non-SP T=8192 (e.g. mixed chunk): counts ONLY on rank 0 (1x after all_reduce).
+    assert check_gate_counts(0, 8192, is_sp=False) is True
+    assert check_gate_counts(3, 8192, is_sp=False) is False
+
+    # EP8 SP S=512 (T_global=4096): below sharded threshold -> no rank counts.
+    assert check_gate_counts(0, 512, is_sp=True) is False
+    assert check_gate_counts(3, 512, is_sp=True) is False
+
+    # EP8 SP S=1024 (T_global=8192): all ranks count their disjoint shard (8 * 1024 = 8192).
+    assert check_gate_counts(0, 1024, is_sp=True) is True
+    assert check_gate_counts(3, 1024, is_sp=True) is True
 
 
 if __name__ == "__main__":

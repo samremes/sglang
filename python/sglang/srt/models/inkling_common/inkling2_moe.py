@@ -143,9 +143,13 @@ class Inkling2Gate(nn.Module):
         # Row s scores the logical expert in physical slot s, so routed ids are slot ids.
         self.expert_slots = expert_slots
         # Routed rows per physical slot for the dynamic expert placement (inkling2_eplb); None when it is off.
+        # Non-SP steps replicate all rows across ranks (rank 0 counts at COUNT_MIN_TOKENS); SP steps shard
+        # S = T_global / world rows per rank (all ranks count at COUNT_MIN_TOKENS // world when is_sp=True).
         self.eplb_counts = None
         self.eplb_counting = False
         self.eplb_count_min_tokens = EPLB_COUNT_MIN_TOKENS
+        self.eplb_sp_counting = False
+        self.eplb_sp_count_min_tokens = EPLB_COUNT_MIN_TOKENS
         # Always placed: the expert placement renumbers expert_slots at runtime, and a reload must follow it.
         for param in (self.weight, self.bias):
             if param is not None:
@@ -168,13 +172,15 @@ class Inkling2Gate(nn.Module):
             return linear_k_group_partials(x.contiguous(), self.weight)
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
-    def forward(self, x):
+    def forward(self, x, *, is_sp: bool = False):
         partials = self.partials(x)
         # The token count is fixed per captured graph, so a graph either always counts or never does.
+        counting = self.eplb_sp_counting if is_sp else self.eplb_counting
+        min_tokens = (
+            self.eplb_sp_count_min_tokens if is_sp else self.eplb_count_min_tokens
+        )
         counts = (
-            self.eplb_counts
-            if self.eplb_counting and x.shape[0] >= self.eplb_count_min_tokens
-            else None
+            self.eplb_counts if counting and x.shape[0] >= min_tokens else None
         )
         if self.topk == 8:
             _, ids, weights = route_topk(

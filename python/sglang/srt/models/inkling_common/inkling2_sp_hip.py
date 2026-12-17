@@ -31,7 +31,8 @@ from sglang.srt.utils import is_gfx95_supported, is_hip
 # Short-convolution width - 1: the rows of history a window carries before its block.
 HALO = 3
 # Shorter extend steps keep the all-reduces: the gathers and the conv-state sync cost more than they save there.
-# With GrandMoE's fused IPC halo (zero NCCL / zero gather_rows), SP wins down to 2048 tokens.
+# With GrandMoE's fused IPC halo (zero NCCL / zero gather_rows), SP prefill wins from 2048 tokens up while
+# non-SP GrandMoE covers smaller steps down to SGLANG_AITER_GRAND_MOE_MIN_TOKENS (default 512).
 MIN_TOKENS = 8192
 GRAND_MOE_SP_MIN_TOKENS = 2048
 

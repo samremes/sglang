@@ -124,11 +124,13 @@ class InklingExpertPlacement:
         self.device = moes[0].gate.weight.device
         self.sp_prefill = sp_prefill
         self.dispatch_groups = _resolve_dispatch_groups(self.num_local, dispatch_groups)
-        # Without SP every rank routes every row, so one rank's counts are the global counts.
-        # Under SP prefill each rank routes S = T_global / world rows, so every rank counts
-        # with threshold COUNT_MIN_TOKENS // world and _start_plan() sums them via all_reduce.
-        counting = True if sp_prefill else (group.rank_in_group == 0)
-        self.gate_count_min_tokens = (
+        # Without SP every rank routes all T rows, so only rank 0 counts at COUNT_MIN_TOKENS (8192).
+        # Under SP prefill each rank routes disjoint S = T_global / world rows, so all ranks count
+        # at COUNT_MIN_TOKENS // world ONLY on SP steps (gate(..., is_sp=True)); non-SP steps still
+        # follow rank-0-only COUNT_MIN_TOKENS so 1024..8191 non-SP steps are never over-counted 8x.
+        non_sp_counting = group.rank_in_group == 0
+        self.gate_count_min_tokens = COUNT_MIN_TOKENS
+        self.sp_gate_count_min_tokens = (
             max(1, COUNT_MIN_TOKENS // group.world_size)
             if sp_prefill
             else COUNT_MIN_TOKENS
@@ -137,8 +139,10 @@ class InklingExpertPlacement:
             moe.gate.eplb_counts = torch.zeros(
                 self.num_experts, dtype=torch.int32, device=self.device
             )
-            moe.gate.eplb_counting = counting
+            moe.gate.eplb_counting = non_sp_counting
             moe.gate.eplb_count_min_tokens = self.gate_count_min_tokens
+            moe.gate.eplb_sp_counting = bool(sp_prefill)
+            moe.gate.eplb_sp_count_min_tokens = self.sp_gate_count_min_tokens
         # A rank receives at most one expert per slot that changes on it: <= 2 per swap.
         slot_bytes = max(
             sum(t.shape[1] for t in _expert_tensors(m.experts)) for m in moes
@@ -147,7 +151,9 @@ class InklingExpertPlacement:
             (2 * MAX_SWAPS, slot_bytes), dtype=torch.uint8, device=self.device
         )
         self.pinned = torch.empty(
-            (len(moes), self.num_experts), dtype=torch.int64, pin_memory=True
+            (len(moes), self.num_experts),
+            dtype=torch.int64,
+            pin_memory=self.device.type == "cuda",
         )
         self.side = torch.cuda.Stream(device=self.device)
         self.p2p = self._p2p_group()
@@ -227,23 +233,32 @@ class InklingExpertPlacement:
             if signature in seen:
                 continue
             seen.add(signature)
-            saved = gate.eplb_counts, gate.eplb_counting
-            gate.eplb_counts, gate.eplb_counting = torch.zeros_like(saved[0]), True
+            saved = (
+                gate.eplb_counts,
+                gate.eplb_counting,
+                getattr(gate, "eplb_sp_counting", False),
+            )
+            gate.eplb_counts = torch.zeros_like(saved[0])
+            gate.eplb_counting = True
+            gate.eplb_sp_counting = True
+            warm_min = (
+                self.sp_gate_count_min_tokens
+                if self.sp_prefill
+                else self.gate_count_min_tokens
+            )
             try:
-                for rows in (
-                    self.gate_count_min_tokens,
-                    self.gate_count_min_tokens + 1,
-                ):
+                for rows in (warm_min, warm_min + 1):
                     gate(
                         torch.zeros(
                             rows,
                             gate.weight.shape[1],
                             dtype=gate.weight.dtype,
                             device=self.device,
-                        )
+                        ),
+                        is_sp=self.sp_prefill,
                     )
             finally:
-                gate.eplb_counts, gate.eplb_counting = saved
+                gate.eplb_counts, gate.eplb_counting, gate.eplb_sp_counting = saved
 
     def quiesce(self) -> None:
         """Before weights are rewritten in place: finish the layer in flight and drop the plan and the moves not

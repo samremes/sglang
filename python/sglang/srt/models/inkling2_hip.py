@@ -139,7 +139,7 @@ def sp_moe(layer, state, attention, sp):
     if experts._should_use_grand_moe(normed, input_sp=True):
         from sglang.srt.models.inkling_common.inkling2_sp_hip import HALO
 
-        weights, ids = layer.mlp.gate(normed)
+        weights, ids = layer.mlp.gate(normed, is_sp=True)
         return experts._forward_grand_moe(
             normed,
             weights,
@@ -149,7 +149,7 @@ def sp_moe(layer, state, attention, sp):
             t_global=sp.padded,
             halo_rows=HALO,
         )
-    weights, ids = layer.mlp.gate(normed)
+    weights, ids = layer.mlp.gate(normed, is_sp=True)
     q, scale = inkling2_moe_aiter.quantize_input(experts, normed)
     q, scale, weights, ids = sp.gather_rows(q, scale, weights.float(), ids.int())
     sums = inkling2_moe_aiter.forward(
